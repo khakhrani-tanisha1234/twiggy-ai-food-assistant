@@ -1,15 +1,47 @@
 import os
 from typing import Any
 from uuid import UUID
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 load_dotenv()
 
-mcp = FastMCP("Twiggy", host="127.0.0.1", port=8001)
+LOCAL_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+LOCAL_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+
+def _transport_security() -> TransportSecuritySettings:
+    # FastMCP only allows localhost Host headers when bound to 127.0.0.1, which
+    # rejects requests to the deployed domain. Also allow the deployment's hosts.
+    hosts = {
+        os.getenv("VERCEL_URL", ""),
+        os.getenv("VERCEL_BRANCH_URL", ""),
+        os.getenv("VERCEL_PROJECT_PRODUCTION_URL", ""),
+        urlparse(os.getenv("MCP_SERVER_URL", "")).netloc,
+        *os.getenv("MCP_ALLOWED_HOSTS", "").split(","),
+    }
+    hosts = sorted(host.strip() for host in hosts if host and host.strip())
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[*LOCAL_HOSTS, *hosts],
+        allowed_origins=[*LOCAL_ORIGINS, *(f"https://{host}" for host in hosts)],
+    )
+
+
+# Stateless JSON responses let any serverless instance answer any request
+# without in-memory sessions or long-lived SSE streams.
+mcp = FastMCP(
+    "Twiggy",
+    host="127.0.0.1",
+    port=8001,
+    stateless_http=True,
+    json_response=True,
+    transport_security=_transport_security(),
+)
 API_BASE_URL = os.getenv("COMMERCE_API_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
