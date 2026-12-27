@@ -89,6 +89,7 @@ class User(Base):
         cascade="all, delete-orphan"
     )
     carts = relationship("Cart", back_populates="user")
+    orders = relationship("Order", back_populates="user")
 
 # -----------------------------
 # User Profile Model
@@ -283,15 +284,44 @@ class Order(Base):
         nullable=False
     )
 
-    user = relationship("User")
+    user = relationship("User", back_populates="orders")
     restaurant = relationship("Restaurant")
     cart = relationship("Cart")
+    conversation_references = relationship(
+        "OrderConversationReference",
+        back_populates="order",
+        cascade="all, delete-orphan",
+    )
 
     items = relationship(
         "OrderItem",
         back_populates="order",
         cascade="all, delete-orphan"
     )
+
+
+class OrderConversationReference(Base):
+    __tablename__ = "order_conversation_references"
+
+    order_id = Column(
+        String,
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    session_id = Column(String(100), primary_key=True)
+    user_id = Column(
+        String,
+        ForeignKey("users.id"),
+        nullable=False,
+        index=True,
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    order = relationship("Order", back_populates="conversation_references")
 
 
 # -----------------------------

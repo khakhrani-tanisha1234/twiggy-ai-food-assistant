@@ -1,4 +1,3 @@
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -76,6 +75,8 @@ def search_restaurants(
     cuisine: str | None = None,
     min_rating: float | None = Query(default=None, ge=0, le=5),
     is_open: bool | None = None,
+    vegetarian: bool | None = None,
+    max_price_band: int | None = Query(default=None, ge=1, le=4),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db)
@@ -100,6 +101,20 @@ def search_restaurants(
     if is_open is not None:
         query = query.filter(
             Restaurant.is_open == is_open
+        )
+
+    if max_price_band is not None:
+        query = query.filter(
+            Restaurant.price_band <= max_price_band
+        )
+
+    if vegetarian:
+        query = query.filter(
+            Restaurant.id.in_(
+                db.query(Dish.restaurant_id)
+                .filter(Dish.veg_type.in_(["veg", "egg"]))
+                .distinct()
+            )
         )
 
     query = query.order_by(

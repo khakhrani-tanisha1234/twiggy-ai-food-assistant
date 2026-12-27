@@ -4,17 +4,19 @@ import secrets
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import (
     Cart,
     CartItem,
+    Dish,
     Restaurant,
     Order,
     OrderItem,
+    OrderConversationReference,
     OrderConfirmation,
     User
 )
@@ -49,15 +51,18 @@ class PlaceOrderRequest(BaseModel):
     confirmation_id: str
     user_confirmed: bool
     high_value_confirmed: bool = False
+    session_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class PlaceOrderResponse(BaseModel):
     message: str
     order_id: str
+    restaurant_id: str
     status: str
     restaurant_name: str
     total: int
     delivery_address: str
+    created_at: datetime
 
 class OrderStatusResponse(BaseModel):
     message: str
@@ -67,11 +72,31 @@ class OrderStatusResponse(BaseModel):
 class TrackOrderResponse(BaseModel):
     message: str
     order_id: str
+    restaurant_id: str
     status: str
     restaurant_name: str
     total: int
     delivery_address: str
     created_at: datetime
+    items: list[dict]
+
+
+class OrderListItem(BaseModel):
+    order_id: str
+    restaurant_id: str
+    restaurant_name: str
+    status: str
+    total: int
+    delivery_address: str
+    created_at: datetime
+
+
+class OrderListResponse(BaseModel):
+    orders: list[OrderListItem]
+    total: int
+    limit: int
+    offset: int
+
 
 class CancelOrderResponse(BaseModel):
     message: str
@@ -104,6 +129,42 @@ def generate_cart_fingerprint(cart, cart_items):
     return hashlib.sha256(
         serialized_data.encode("utf-8")
     ).hexdigest()
+
+
+def normalize_allergen(value: str) -> str:
+    normalized = value.strip().lower().replace("-", "_")
+    return {
+        "peanuts": "peanut",
+        "tree nuts": "tree_nut",
+        "tree_nuts": "tree_nut",
+        "milk": "dairy",
+    }.get(normalized, normalized)
+
+
+def validate_cart_safety(profile, cart_items):
+    allowed = {
+        "veg": {"veg"},
+        "jain": {"veg"},
+        "eggetarian": {"veg", "egg"},
+        "nonveg": {"veg", "egg", "nonveg"},
+    }
+    diet = profile.diet.lower()
+    if diet not in allowed:
+        raise HTTPException(status_code=400, detail="Unsupported dietary preference.")
+
+    user_allergens = {normalize_allergen(v) for v in (profile.allergens or [])}
+    for item in cart_items:
+        dish = item.dish
+        if dish.veg_type not in allowed[diet]:
+            raise HTTPException(status_code=403, detail="Cart contains a dish that violates your diet.")
+        if diet == "jain" and not dish.jain_friendly:
+            raise HTTPException(status_code=403, detail="Cart contains a dish that is not Jain-friendly.")
+        if user_allergens:
+            if not isinstance(dish.allergens, list) or not dish.allergens:
+                raise HTTPException(status_code=403, detail="Allergen information is unavailable for a cart dish.")
+            dish_allergens = {normalize_allergen(v) for v in dish.allergens}
+            if user_allergens.intersection(dish_allergens):
+                raise HTTPException(status_code=403, detail="Cart contains a dish with a restricted allergen.")
 
 
 # -----------------------------
@@ -142,6 +203,11 @@ def preview_order(
             detail="Your cart is empty."
         )
 
+    profile = current_user.profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="User profile not found.")
+    validate_cart_safety(profile, cart_items)
+
     # 3. Retrieve restaurant
     restaurant = db.query(Restaurant).filter(
         Restaurant.id == cart.restaurant_id
@@ -168,6 +234,8 @@ def preview_order(
             detail="Please add a delivery address to your profile."
         )
 
+    validate_cart_safety(profile, cart_items)
+
     # 5. Calculate order total
     items = []
     subtotal = 0
@@ -188,6 +256,12 @@ def preview_order(
         total_items += item.quantity
 
     total = subtotal
+
+    if total > profile.budget:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This order exceeds your default food budget of ₹{profile.budget}.",
+        )
 
     # 6. Generate cart fingerprint
     fingerprint = generate_cart_fingerprint(
@@ -247,6 +321,10 @@ def place_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    session_id = data.session_id.strip() if data.session_id is not None else None
+    if data.session_id is not None and not session_id:
+        raise HTTPException(status_code=422, detail="session_id must not be blank.")
+
     if not data.user_confirmed:
         raise HTTPException(
             status_code=400,
@@ -271,6 +349,9 @@ def place_order(
         )
 
     now = datetime.now(timezone.utc)
+    expires_at = confirmation.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if confirmation.used_at is not None:
         raise HTTPException(
@@ -278,7 +359,7 @@ def place_order(
             detail="This confirmation ID has already been used."
         )
 
-    if confirmation.expires_at <= now:
+    if expires_at <= now:
         raise HTTPException(
             status_code=400,
             detail="Confirmation ID has expired. Preview your order again."
@@ -389,6 +470,13 @@ def place_order(
                 )
             )
 
+        if session_id is not None:
+            db.add(OrderConversationReference(
+                order_id=order.id,
+                user_id=current_user.id,
+                session_id=session_id,
+            ))
+
         confirmation.used_at = now
         cart.status = "ordered"
 
@@ -405,11 +493,82 @@ def place_order(
     return PlaceOrderResponse(
         message="Order placed successfully!",
         order_id=order.id,
+        restaurant_id=restaurant.id,
         status=order.status,
         restaurant_name=restaurant.name,
         total=order.total,
-        delivery_address=order.delivery_address
+        delivery_address=order.delivery_address,
+        created_at=order.created_at,
     )
+
+
+@router.get("", response_model=OrderListResponse)
+def list_orders(
+    status_filter: str | None = Query(default=None, alias="status"),
+    active_only: bool = False,
+    session_id: str | None = Query(default=None, min_length=1, max_length=100),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    allowed_statuses = {
+        "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY",
+        "DELIVERED", "CANCELLED",
+    }
+    if status_filter is not None:
+        status_filter = status_filter.strip().upper()
+        if status_filter not in allowed_statuses:
+            raise HTTPException(status_code=422, detail="Unsupported order status.")
+        if active_only:
+            raise HTTPException(
+                status_code=422,
+                detail="status cannot be combined with active_only.",
+            )
+    if session_id is not None:
+        session_id = session_id.strip()
+        if not session_id:
+            raise HTTPException(status_code=422, detail="session_id must not be blank.")
+
+    query = db.query(Order).filter(Order.user_id == current_user.id)
+    if session_id is not None:
+        query = query.join(
+            OrderConversationReference,
+            OrderConversationReference.order_id == Order.id,
+        ).filter(
+            OrderConversationReference.user_id == current_user.id,
+            OrderConversationReference.session_id == session_id,
+        )
+    if status_filter is not None:
+        query = query.filter(Order.status == status_filter)
+    elif active_only:
+        query = query.filter(Order.status.notin_(("DELIVERED", "CANCELLED")))
+
+    total = query.count()
+    orders = (
+        query.order_by(Order.created_at.desc(), Order.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return OrderListResponse(
+        orders=[
+            OrderListItem(
+                order_id=order.id,
+                restaurant_id=order.restaurant.id,
+                restaurant_name=order.restaurant.name,
+                status=order.status,
+                total=order.total,
+                delivery_address=order.delivery_address,
+                created_at=order.created_at,
+            )
+            for order in orders
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
 
 @router.post("/{order_id}/simulate-next-status",
              response_model=OrderStatusResponse)
@@ -481,11 +640,22 @@ def track_order(
     return {
         "message": "Order tracking details retrieved successfully!",
         "order_id": order.id,
+        "restaurant_id": order.restaurant_id,
         "status": order.status,
         "restaurant_name": order.restaurant.name,
         "total": order.total,
         "delivery_address": order.delivery_address,
-        "created_at": order.created_at
+        "created_at": order.created_at,
+        "items": [
+            {
+                "dish_id": item.dish_id,
+                "dish_name": item.dish_name,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+                "line_total": item.quantity * item.unit_price,
+            }
+            for item in order.items
+        ],
     }
 
 @router.post("/{order_id}/cancel", response_model=CancelOrderResponse)

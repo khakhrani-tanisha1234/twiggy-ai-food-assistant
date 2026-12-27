@@ -1,9 +1,11 @@
 
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import jwt
+from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
     Depends,
@@ -17,6 +19,8 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import User, UserProfile
+
+load_dotenv()
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -73,6 +77,38 @@ class UserResponse(BaseModel):
     city: str
     address: str | None
     budget: int
+
+
+class ProfileUpdateRequest(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None
+    allergens: list[str] | None = None
+    city: str | None = Field(default=None, min_length=2, max_length=100)
+    address: str | None = None
+    budget: int | None = Field(default=None, gt=0)
+
+
+class EvalTokenRequest(BaseModel):
+    profile_id: str = Field(min_length=1, max_length=100)
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] = "veg"
+    allergens: list[str] = Field(default_factory=list)
+    city: str = Field(min_length=2, max_length=100)
+    address: str | None = None
+    budget: int = Field(default=500, gt=0)
+
+
+def _profile_response(current_user: User) -> UserResponse:
+    profile = current_user.profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="User profile not found.")
+    return UserResponse(
+        user_id=current_user.id,
+        email=current_user.email,
+        diet=profile.diet,
+        allergens=profile.allergens,
+        city=profile.city,
+        address=profile.address,
+        budget=profile.budget,
+    )
 
 
 # -----------------------------
@@ -252,20 +288,74 @@ def get_current_user(
 def get_my_profile(
     current_user: User = Depends(get_current_user)
 ):
+    return _profile_response(current_user)
+
+
+@router.patch("/me", response_model=UserResponse)
+def update_my_profile(
+    data: ProfileUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     profile = current_user.profile
-
     if not profile:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User profile not found."
-        )
+        raise HTTPException(status_code=404, detail="User profile not found.")
 
-    return UserResponse(
-        user_id=current_user.id,
-        email=current_user.email,
-        diet=profile.diet,
-        allergens=profile.allergens,
-        city=profile.city,
-        address=profile.address,
-        budget=profile.budget
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(profile, field, value)
+
+    try:
+        db.commit()
+        db.refresh(profile)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not update profile.")
+
+    return _profile_response(current_user)
+
+
+@router.post("/eval/token", response_model=TokenResponse)
+def eval_token(
+    data: EvalTokenRequest,
+    db: Session = Depends(get_db),
+):
+    email = f"eval-{data.profile_id.strip().lower()}@twiggy.local"
+    user = db.query(User).filter(User.email == email).first()
+
+    if not user:
+        user = User(
+            email=email,
+            password_hash=password_hash.hash(secrets.token_urlsafe(32)),
+        )
+        db.add(user)
+        db.flush()
+        db.add(UserProfile(
+            user_id=user.id,
+            diet=data.diet,
+            allergens=data.allergens,
+            city=data.city,
+            address=data.address,
+            budget=data.budget,
+        ))
+    else:
+        profile = user.profile
+        if profile:
+            profile.diet = data.diet
+            profile.allergens = data.allergens
+            profile.city = data.city
+            profile.address = data.address
+            profile.budget = data.budget
+
+    try:
+        db.commit()
+        db.refresh(user)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not create evaluation profile.")
+
+    token = create_access_token(user.id)
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     )

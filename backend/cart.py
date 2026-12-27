@@ -101,6 +101,12 @@ def add_to_cart(
             detail="Restaurant not found."
         )
 
+    if not restaurant.is_open:
+        raise HTTPException(
+            status_code=400,
+            detail="This restaurant is currently closed."
+        )
+
     # 4. Check dietary restrictions
     diet = profile.diet.lower()
 
@@ -197,6 +203,18 @@ def add_to_cart(
         )
 
         db.add(cart_item)
+
+    db.flush()
+    prospective_subtotal = sum(
+        item.quantity * item.unit_price
+        for item in db.query(CartItem).filter(CartItem.cart_id == cart.id).all()
+    )
+    if prospective_subtotal > profile.budget:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=f"This would exceed your default food budget of ₹{profile.budget}.",
+        )
 
     # 10. Save changes
     try:
@@ -359,6 +377,18 @@ def update_cart_item(
 
     # Update quantity
     cart_item.quantity = data.quantity
+
+    db.flush()
+    subtotal = sum(
+        item.quantity * item.unit_price
+        for item in db.query(CartItem).filter(CartItem.cart_id == cart_item.cart_id).all()
+    )
+    if current_user.profile and subtotal > current_user.profile.budget:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=f"This would exceed your default food budget of ₹{current_user.profile.budget}.",
+        )
 
     try:
         db.commit()
