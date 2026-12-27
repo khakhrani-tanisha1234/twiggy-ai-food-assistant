@@ -1,0 +1,21 @@
+# FastAPI API and Uvicorn deployment server
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+
+# PostgreSQL and ORM
+SQLAlchemy==2.1.10
+psycopg[binary]==3.3.10
+
+# API schemas, authentication, and configuration
+pydantic==2.14.4
+PyJWT==2.15.1
+pwdlib[argon2]==0.4.2
+email-validator==2.4.0
+python-dotenv==1.2.4
+
+# MCP server/client and HTTP requests
+mcp==1.30.0
+httpx==0.29.0
+
+# Dataset validation/import utilities
+pandas==3.1.2
