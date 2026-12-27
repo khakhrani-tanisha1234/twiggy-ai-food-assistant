@@ -97,3 +97,47 @@ def test_user_preferences_mcp_tool_forwards_auth_and_omits_address(monkeypatch):
         "http://127.0.0.1:8000/auth/me",
         {"Authorization": "Bearer user-token"},
     )]
+
+def test_transport_security_allows_deployed_mcp_host(monkeypatch):
+    monkeypatch.setenv("MCP_SERVER_URL", "https://twiggy.example.app/mcp")
+    monkeypatch.setenv("VERCEL_URL", "twiggy-abc123.vercel.app")
+
+    settings = mcp_server._transport_security()
+
+    assert "twiggy.example.app" in settings.allowed_hosts
+    assert "twiggy-abc123.vercel.app" in settings.allowed_hosts
+    assert "localhost:*" in settings.allowed_hosts
+    assert "evil.example" not in settings.allowed_hosts
+
+
+def test_fastapi_app_serves_stateless_json_mcp_endpoint():
+    from fastapi.testclient import TestClient
+
+    from backend.main import app
+
+    with TestClient(app, base_url="http://localhost:8000") as client:
+        response = client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
+        rejected = client.post(
+            "/mcp",
+            headers={"Host": "evil.example", "Accept": "application/json, text/event-stream"},
+            json={},
+        )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert "mcp-session-id" not in response.headers
+    assert response.json()["result"]["serverInfo"]["name"] == "Twiggy"
+    assert rejected.status_code == 421
